@@ -457,3 +457,23 @@ amdxhci-preflight/
 │   └── build-report.txt
 └── README.md
 ```
+
+---
+
+## 4. v3.0.0：把「跑了」变成「可核对」
+
+v2 之后这一版只加了一件东西，但它决定了这个 kext 到底能不能被验证：**执行结果同时写进 NVRAM**。
+
+| 通道 | 命令 | 能回答什么 |
+|---|---|---|
+| ioreg | `ioreg -rc IOPCIDevice -l \| grep amdxhci` | 这一次启动时它看到了什么、写了什么 |
+| 内核日志 | `log show --last boot \| grep -i amdxhci` | 同上，按时间顺序 |
+| **NVRAM** | `nvram -p \| grep amdxhci` | **重启后仍在**：`amdxhci-result` 里是分类结论、状态位、flag 位和端口数 |
+
+第三行是关键：前两条会随着这次启动一起消失，而 NVRAM 变量跨重启存活，所以「开机后控制器到底被怎么处理过」可以事后核对，不用赌一台可能卡死的机器还能进得去。
+
+格式：`<report line>|st=<status>|fl=<flags>`，例如 `v3.0.0 ok 0x1022:0x1639 ports=8 ho=ok reset=ok|st=0|fl=0x0`。
+
+仍然刻意 `return false` 交还给 `AppleUSBXHCIPCI`——本 kext 从不占用控制器，只负责把它整理成 Apple 能接手的初态。每一步都有界，超时只置 flag，最坏 ~1.3 s，`max_total_ms` 硬上限 5 s。
+
+关闭：`-amdxhci_off`（完全跳过）；`-amdxhci_dryrun`（只分类，零写入）。

@@ -30,6 +30,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IONVRAM.h>
 
 /* boot-arg parsing moved between SDK releases; both spellings and no header
  * at all (CLT ships Kernel.framework without the pexpert prototypes) exist. */
@@ -52,7 +53,26 @@ static void pf_options(amdxhci::Options* opt)
 {
 	uint32_t v;
 
-	amdxhci::Defaults(opt);
+	/*
+	 * v2 default: the minimal Renoir profile (PCI PM, legacy hand-off, CNR,
+	 * halt). -amdxhci_full restores the v1 profile, in which halt is
+	 * followed by HCRST, ring zeroing, a PORTSC rewrite and a PCI-level MSI
+	 * disable. Those three are opt-in now because AppleUSBXHCIPCI resets and
+	 * reprograms the controller itself when it attaches: a second, different
+	 * reset adds risk without adding state, and clearing MSI enables or the
+	 * port change bits takes away state that driver expects to manage.
+	 */
+	amdxhci::MinimalDefaults(opt);
+	if (PE_parse_boot_argn("-amdxhci_full", &v, sizeof v))
+		amdxhci::Defaults(opt);
+	if (PE_parse_boot_argn("-amdxhci_reset", &v, sizeof v))
+		opt->reset = true;
+	if (PE_parse_boot_argn("-amdxhci_ports", &v, sizeof v))
+		opt->ports = true;
+	if (PE_parse_boot_argn("-amdxhci_msi", &v, sizeof v))
+		opt->msi = true;
+	if (PE_parse_boot_argn("-amdxhci_nohalt", &v, sizeof v))
+		opt->halt = false;
 	if (PE_parse_boot_argn("-amdxhci_nohandoff", &v, sizeof v))
 		opt->handoff = false;
 	if (PE_parse_boot_argn("-amdxhci_noreset", &v, sizeof v))
@@ -61,6 +81,10 @@ static void pf_options(amdxhci::Options* opt)
 		opt->ports = false;
 	if (PE_parse_boot_argn("-amdxhci_nomsi", &v, sizeof v))
 		opt->msi = false;
+	if (PE_parse_boot_argn("-amdxhci_nowrc", &v, sizeof v))
+		opt->portsc_wrc = false;
+	if (PE_parse_boot_argn("-amdxhci_wrc", &v, sizeof v))
+		opt->portsc_wrc = true;
 	if (PE_parse_boot_argn("-amdxhci_rxdetect_all", &v, sizeof v))
 		opt->rxdetect_all = true;
 	if (PE_parse_boot_argn("-amdxhci_dryrun", &v, sizeof v))
@@ -77,6 +101,8 @@ static void pf_options(amdxhci::Options* opt)
 		opt->reset_ms = v;
 	if (PE_parse_boot_argn("amdxhci_handoff_ms", &v, sizeof v) && v)
 		opt->handoff_ms = v;
+	if (PE_parse_boot_argn("amdxhci_d0_ms", &v, sizeof v) && v && v <= 5000U)
+		opt->d0_ms = v;
 	if (PE_parse_boot_argn("amdxhci_retries", &v, sizeof v) && v && v <= 8U)
 		opt->reset_retries = v;
 	if (PE_parse_boot_argn("amdxhci_log", &v, sizeof v))
@@ -166,7 +192,7 @@ static void pf_log(void* ctx, const char* msg)
  * Firmware frequently hands the controller over in D3 or with bus mastering
  * off, and touching the registers in that state is what wedges a boot.
  */
-static void pf_pci_prepare(IOPCIDevice* device)
+static const char* pf_pci_prepare(IOPCIDevice* device, uint32_t d0_ms)
 {
 	uint16_t cmd = device->configRead16(kIOPCIConfigCommand);
 	uint16_t want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
@@ -175,23 +201,78 @@ static void pf_pci_prepare(IOPCIDevice* device)
 		device->configWrite16(kIOPCIConfigCommand, want);
 
 	UInt8 pmOff = 0;
-	if (device->findPCICapability(1U, &pmOff)) {
-		uint16_t pmcsr = device->configRead16(static_cast<uint8_t>(pmOff + 4U));
-		if (pmcsr & 3U) {
-			device->configWrite16(static_cast<uint8_t>(pmOff + 4U),
-					      static_cast<uint16_t>(pmcsr & ~3U));
-			IOSleep(10);
-		}
-	}
+	if (!device->findPCICapability(1U, &pmOff))
+		return "no-pm-cap";
+
+	uint8_t pmcsrOff = static_cast<uint8_t>(pmOff + 4U);
+	uint16_t pmcsr = device->configRead16(pmcsrOff);
+	uint16_t state = static_cast<uint16_t>(pmcsr & 3U);
+
+	if (state == 0U)
+		return "d0";
+
+	device->configWrite16(pmcsrOff, static_cast<uint16_t>(pmcsr & ~3U));
+
+	/*
+	 * This delay is the one piece of Renoir-specific knowledge in the whole
+	 * kext. Reading BAR0 too early after a D3 -> D0 transition returns ~0
+	 * from every register, i.e. the controller looks like it has "no-op
+	 * registers" or like a phantom device; it answers only once the
+	 * transition has settled. AMD's own defect here is documented by the
+	 * id: Linux flags exactly 1022:1639 with XHCI_BROKEN_D3COLD_S2I and
+	 * stable carries "PCI: Increase D3 delay for AMD Renoir/Cezanne XHCI".
+	 * 120 ms covers the delay those patches add; amdxhci_d0_ms overrides it.
+	 */
+	IOSleep(d0_ms ? d0_ms : 120U);
+
+	/* Some functions lose the command word across the transition. */
+	cmd = device->configRead16(kIOPCIConfigCommand);
+	want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
+	if (want != cmd)
+		device->configWrite16(kIOPCIConfigCommand, want);
+
+	return state == 3U ? "d3hot->d0" : state == 2U ? "d2->d0" : "d1->d0";
 }
 
 /* Run the preflight and publish the result. Returns false when skipped. */
+/*
+ * The report also goes into NVRAM, not just into the device node.
+ *
+ * The ioreg property dies with the boot and the boot log is only readable once
+ * a lot else worked; a variable survives both and any OS can read it back with
+ * "nvram -p | grep amdxhci". That is what turns "the kext ran" into evidence:
+ * the line carries the classifier verdict, the flag bits and the port count, so
+ * a boot where nothing was wrong is distinguishable from one where the handoff
+ * timed out. Best effort - a machine whose IODTNVRAM is not up yet keeps the
+ * ioreg property and nothing else happens.
+ */
+static void pf_publish_nvram(const char* line, uint32_t status, uint32_t flags)
+{
+	IOService* svc = IOService::waitForService(
+		IOService::serviceMatching("IODTNVRAM"), (mach_timespec_t*)0);
+	IODTNVRAM* nvram = svc ? OSDynamicCast(IODTNVRAM, svc) : 0;
+	char buf[256];
+	OSString* s;
+
+	if (!nvram)
+		return;
+	snprintf(buf, sizeof buf, "%s|st=%u|fl=0x%x", line, status, flags);
+	s = OSString::withCString(buf);
+	if (!s)
+		return;
+	const OSSymbol* key = OSSymbol::withCStringNoCopy("amdxhci-result");
+	if (key)
+		nvram->setProperty(key, s);
+	s->release();
+}
+
 static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 {
 	IOMemoryMap* map = device->mapDeviceMemoryWithIndex(0U);
 	amdxhci::Io io;
 	amdxhci::Report report;
 	PfCtx ctx;
+	const char* pm;
 
 	if (!map || !map->getVirtualAddress()) {
 		if (map)
@@ -220,6 +301,9 @@ static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 	io.device	= device->configRead16(kIOPCIConfigDeviceID);
 
 	device->setProperty("amdxhci-preflight-enabled", true);
+	device->setProperty("amdxhci-version", AMDXHCI_PF_VERSION);
+	device->setProperty("amdxhci-mode",
+			    (opt.reset || opt.ports || opt.msi) ? "full" : "min");
 	/*
 	 * A dry run classifies the controller and publishes the report without a
 	 * single MMIO or PCI-config write. That makes it safe on a machine whose
@@ -227,9 +311,21 @@ static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 	 * how the whole chain - entry point, OSMetaClass registration, personality
 	 * match, start(), report - can be proven before it is deployed on AMD.
 	 */
-	if (!opt.dryrun)
-		pf_pci_prepare(device);
+	pm = "dryrun";
+	if (!opt.dryrun) {
+		/*
+		 * D0 before the first BAR0 read, and settle afterwards: this is
+		 * the step that makes a controller the firmware left in D3hot
+		 * answer at all.
+		 */
+		pm = pf_pci_prepare(device, opt.d0_ms);
+		device->setProperty("amdxhci-pm", pm);
+		device->setProperty("amdxhci-d0-ms",
+				    static_cast<unsigned long long>(opt.d0_ms), 32U);
+	}
 	report = amdxhci::Run(io, opt);
+	if (!opt.dryrun)
+		pf_publish_nvram(report.line, report.status, report.flags);
 
 	device->setProperty("amdxhci-preflight", report.line);
 	device->setProperty("amdxhci-status", static_cast<unsigned long long>(report.status), 32U);
@@ -251,7 +347,7 @@ static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 	if (report.flags & amdxhci::kFlagPhantom)
 		device->setProperty("amdxhci-phantom", true);
 
-	IOLog("AMDXHCIPreflight: %s\n", report.line);
+	IOLog("AMDXHCIPreflight: v" AMDXHCI_PF_VERSION " %s\n", report.line);
 	map->release();
 	return true;
 }
@@ -273,6 +369,7 @@ IOService* com_yg_AMDXHCIPreflight::probe(IOService* provider, SInt32* score)
 	uint16_t vendor, devid;
 	uint32_t v;
 	bool any;
+	bool anydev;
 
 	if (!device)
 		return 0;
@@ -280,12 +377,14 @@ IOService* com_yg_AMDXHCIPreflight::probe(IOService* provider, SInt32* score)
 	devid = device->configRead16(kIOPCIConfigDeviceID);
 
 	/*
-	 * -amdxhci_anyvendor exists only so the plumbing (entry point, class
-	 * registration, personality match, start, report) can be exercised on a
-	 * non-AMD machine in dry-run mode. Without -amdxhci_dryrun start() refuses
-	 * to touch a controller that is not AMD's, so this cannot misfire.
+	 * -amdxhci_anyvendor / -amdxhci_anydev exist only so the plumbing
+	 * (entry point, class registration, personality match, start, report)
+	 * can be exercised on a non-AMD or non-Renoir machine in dry-run mode.
+	 * Without those arguments start() refuses to touch a controller that
+	 * is not AMD's, so this cannot misfire.
 	 */
-	any = PE_parse_boot_argn("-amdxhci_anyvendor", &v, sizeof v) != 0;
+	any    = PE_parse_boot_argn("-amdxhci_anyvendor", &v, sizeof v) != 0;
+	anydev = PE_parse_boot_argn("-amdxhci_anydev", &v, sizeof v) != 0;
 
 	/*
 	 * Never probe a slot that does not answer, and touch no MMIO here: probe
@@ -295,6 +394,15 @@ IOService* com_yg_AMDXHCIPreflight::probe(IOService* provider, SInt32* score)
 	if (devid == 0xFFFFU)
 		return 0;
 	if (!any && vendor != 0x1022U)
+		return 0;
+	/*
+	 * 1022:1639 is the Renoir / Lucienne / Cezanne xHCI, the device Linux
+	 * calls PCI_DEVICE_ID_AMD_RENOIR_XHCI. Keep the device check even
+	 * though Info.plist already primary-matches it: the plist is easier to
+	 * get wrong than this line, and matching 1022:1633 (the GPU root port)
+	 * or a 400-series chipset xHCI must never happen by accident.
+	 */
+	if (!anydev && devid != 0x1639U)
 		return 0;
 
 	if (score)
@@ -328,11 +436,16 @@ bool com_yg_AMDXHCIPreflight::start(IOService* provider)
 	else
 		pf_run(device, opt);
 
+	device->setProperty("amdxhci-ran", true);
+
 	/*
-	 * Withdraw on purpose. IOKit detaches this candidate and starts the next
-	 * match, AppleUSBXHCIPCI, which now finds a controller that is in D0,
-	 * halted, reset, free of firmware DMA state, with MSI disarmed and with
-	 * the legacy semaphore already taken over.
+	 * Withdraw on purpose. IOKit keeps the losers of a match category in
+	 * an ordered set and starts the next candidate when start() returns
+	 * false (IOService.cpp:4180-4231), and because this personality leaves
+	 * IOMatchCategory unset it shares the default category with
+	 * AppleUSBXHCIPCI - so that driver is started immediately after this
+	 * one withdraws. That is the whole mechanism: own the controller for
+	 * the time it takes to make it reachable, then hand it back.
 	 */
 	return false;
 }

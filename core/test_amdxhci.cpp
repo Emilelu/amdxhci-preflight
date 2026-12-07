@@ -388,6 +388,7 @@ int main()
 		Options o = fast_opts();
 		Report r = Run(m.io(), o);
 		check_eq("healthy", "status", r.status, kStatusOk);
+		check_eq("healthy", "mode marker (full)", (long)r.mode, 0);
 		check("healthy", "halted", (r.flags & kFlagHalted) != 0);
 		check("healthy", "reset ok", (r.flags & kFlagResetOk) != 0);
 		check("healthy", "rings zeroed", (r.flags & kFlagRingsZeroed) != 0);
@@ -648,6 +649,86 @@ int main()
 		check_eq("nostop", "config untouched", (long)m.r32(0x78), 0x3F);
 		check_eq("nostop", "status", r.status, kStatusWarn);
 		std::printf("  line: %s\n", r.line);
+	}
+
+	// 16. the v2 default profile: legacy hand-off plus halt, nothing else --
+	{
+		banner("minimal profile (v2 default)");
+		Mock m(Mock::kHealthy, 8);
+		Options o;
+		MinimalDefaults(&o);
+		o.log_level = 2;
+		Report r = Run(m.io(), o);
+
+		check_eq("min", "mode marker", (long)r.mode, 1);
+		check("min", "no phantom", (r.flags & kFlagPhantom) == 0);
+		check_eq("min", "status", r.status, kStatusOk);
+
+		/* The hand-off happened and left the OS in charge. */
+		check_eq("min", "legs bios owned", (long)(m.legs_sup & kLegSupBiosOwned), 0);
+		check_eq("min", "legs os owned", (long)(m.legs_sup & kLegSupOsOwned), kLegSupOsOwned);
+		check_eq("min", "legs smi master off", (long)(m.legs_ctl & 1u), 0);
+		check_eq("min", "legs smi events acked", (long)(m.legs_ctl & kLegCtlSmiEvents), kLegCtlSmiEvents);
+
+		/* The halt happened. */
+		check("min", "halted", (r.flags & kFlagHalted) != 0);
+		check_eq("min", "usbcmd rs clear", (long)(m.r32(0x40) & kCmdRunStop), 0);
+
+		/* Nothing else did: no HCRST, no ring zeroing, no port or MSI work. */
+		check("min", "no HCRST issued", m.reset_pending == false);
+		check("min", "no reset claimed", (r.flags & kFlagResetOk) == 0);
+		check("min", "rings NOT zeroed", (r.flags & kFlagRingsZeroed) == 0);
+		check_eq("min", "crcr untouched", (long)m.r32(0x58), 0xDEADB000);
+		check_eq("min", "dcbaap untouched", (long)m.r32(0x70), 0xC0FFEE00);
+		check_eq("min", "config untouched", (long)m.r32(0x78), 0x3F);
+		check("min", "ports NOT cleared", (r.flags & kFlagPortsCleared) == 0);
+		check_eq("min", "port2 still polling", (long)((m.port_sc[2] >> 5) & 0xF), (long)kLinkPolling);
+		check_eq("min", "port2 change bits kept", (long)(m.port_sc[2] & kPortChangeBits),
+			 (long)(kPortConnChange | kPortLinkStChg));
+		check("min", "msi NOT disabled", (r.flags & kFlagMsiOff) == 0);
+		check_eq("min", "msi enable kept", (long)(m.cfg_read16(0x52) & 1), 1);
+		check_eq("min", "no cfg writes", (long)m.cfg_writes, 0);
+		check("min", "line says mode=min", std::strstr(r.line, "mode=min") != 0);
+		check("min", "line says rst=skip", std::strstr(r.line, "rst=skip") != 0);
+		std::printf("  line: %s\n", r.line);
+	}
+
+	// 17. PORTSC.WRC quirk (GUX RootHub.cpp:557-571) ---------------------
+	{
+		banner("portsc wrc");
+		Mock m(Mock::kHealthy, 8);
+		/* Firmware left a warm reset change latched on port 1 only. */
+		m.port_sc[1] = kPortConnStat | kPortEnabled | kPortPower | (kLinkU0 << 5) |
+			       kPortWarmRstChg | kPortLinkStChg;
+		m.port_sc[4] = kPortConnStat | kPortPower | (kLinkU3 << 5);	/* no WRC */
+		uint32_t before_pp = m.port_sc[1] & kPortPower;
+
+		Options o;
+		MinimalDefaults(&o);
+		Report r = Run(m.io(), o);
+
+		check_eq("wrc", "flag set", (long)(r.flags & kFlagWrcFixed), (long)kFlagWrcFixed);
+		check_eq("wrc", "one port fixed", (long)r.wrc_ports, 1);
+		check_eq("wrc", "port1 wrc cleared", (long)(m.port_sc[1] & kPortWarmRstChg), 0);
+		check_eq("wrc", "port1 power kept", (long)(m.port_sc[1] & kPortPower), (long)before_pp);
+		check_eq("wrc", "port1 link state kept", (long)((m.port_sc[1] >> 5) & 0xF), (long)kLinkU0);
+		/* CSC is NOT ours to clear: a driver that misses it misses a device. */
+		check_eq("wrc", "port1 csc kept", (long)(m.port_sc[1] & kPortConnStat), (long)kPortConnStat);
+		check_eq("wrc", "port4 untouched", (long)(m.port_sc[4] & kPortChangeBits), 0);
+		check("wrc", "line has wrc=", std::strstr(r.line, "wrc=1") != 0);
+		std::printf("  line: %s\n", r.line);
+
+		/* A dead register window must be reported, never written into. */
+		Mock dead(Mock::kHealthy, 8);
+		for (uint8_t i = 0; i < 8; ++i)
+			dead.port_sc[i] = 0;
+		Options od;
+		MinimalDefaults(&od);
+		uint32_t writes_before = dead.mmio_writes;
+		Report rd = Run(dead.io(), od);
+		check("wrc", "dead window flagged", (rd.flags & kFlagRegFault) != 0);
+		check("wrc", "dead window not written", dead.mmio_writes == writes_before ||
+		      (dead.port_sc[0] == 0 && dead.port_sc[7] == 0));
 	}
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_fail);

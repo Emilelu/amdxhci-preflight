@@ -7,22 +7,33 @@
 //  amdxhci::Io callback table, so the exact same code can be unit tested on the
 //  host against a simulated controller (see test_amdxhci.cpp).
 //
-//  What it does, in order:
-//    1. sanity: is there a real controller behind BAR0 (or a phantom device)?
-//    2. drain CNR so the later reset cannot be issued while the HC is busy
-//    3. xHCI legacy support: mask the BIOS SMI enables, take OS ownership
-//    4. halt the controller (clear RS/INTE/EWE/HSEE)
-//    5. host controller reset, bounded, with retries
-//    6. zero CRCR / DCBAAP / CONFIG (no firmware DMA state left)
-//    7. write-1-to-clear USBSTS and every port change bit, unstick link states
-//    8. disable MSI and MSI-X enable bits at the PCI level
+//  Two profiles share one code path:
 //
-//  Everything above is bounded in time, idempotent and safe to run on a
+//  minimal (MinimalDefaults, what the kext runs by default since v2):
+//    1. sanity: is there a real controller behind BAR0 (or a phantom device)?
+//    2. xHCI legacy support: mask the BIOS SMI enables, take OS ownership
+//    3. drain CNR, then halt the controller (clear RS / INTE)
+//
+//    This is the whole of what Linux does on an AMD xHC before the driver
+//    binds (pci-quirks.c, quirk_usb_handoff_xhci). Nothing else has to be
+//    repaired on Renoir: see MinimalDefaults below for the evidence.
+//
+//  full (Defaults, v1 behaviour, opt-in with -amdxhci_full):
+//    4. host controller reset, bounded, with retries
+//    5. zero CRCR / DCBAAP / CONFIG (no firmware DMA state left)
+//    6. write-1-to-clear USBSTS and every port change bit, unstick link states
+//    7. disable MSI and MSI-X enable bits at the PCI level
+//    8. optional PCIe function level reset ahead of everything else
+//
+//  Everything is bounded in time, idempotent and safe to run on a
 //  controller that is already in a clean state.
 //
 
 #ifndef AMDXHCI_PREFLIGHT_H
 #define AMDXHCI_PREFLIGHT_H
+
+/* Bumped whenever the default profile changes; the kext logs it. */
+#define AMDXHCI_PF_VERSION "3.0.0"
 
 #include <stdint.h>
 
@@ -165,7 +176,9 @@ enum
 	kFlagDryRun		= 1u << 15,	/* classify only: zero writes by design */
 	kFlagFlrOk		= 1u << 16,	/* PCIe function level reset completed */
 	kFlagFlrSkipped		= 1u << 17,	/* no PCIe capability, or no FLR support */
-	kFlagFlrTimeout		= 1u << 18	/* FLR never reported completion */
+	kFlagFlrTimeout		= 1u << 18,	/* FLR never reported completion */
+	kFlagMinimal		= 1u << 19,	/* legacy-handoff-only profile */
+	kFlagWrcFixed		= 1u << 20	/* stale PORTSC.WRC written back */
 };
 
 enum
@@ -201,10 +214,12 @@ struct Io
 
 struct Options
 {
+	bool		halt;			/* clear USBCMD.RS and wait for HCH */
 	bool		handoff;		/* touch the legacy support capability */
 	bool		reset;			/* halt + host controller reset */
 	bool		ports;			/* clear port change bits / unstick PLS */
 	bool		msi;			/* disable MSI and MSI-X enables */
+	bool		portsc_wrc;		/* clear stale PORTSC.WRC, preserve the rest */
 	bool		rxdetect_all;		/* force RxDetect on every port, not only stuck ones */
 	bool		dryrun;			/* classify only: no MMIO write, no PCI-config write */
 	bool		flr;			/* PCIe function level reset before anything else */
@@ -214,6 +229,7 @@ struct Options
 	uint32_t	handoff_ms;		/* wait for BIOS_OWNED to clear */
 	uint32_t	reset_retries;		/* total HCRST attempts, >= 1 */
 	uint32_t	flr_ms;			/* wait for FLR to report completion */
+	uint32_t	d0_ms;			/* PCI D3->D0 settle, used by the kext side */
 	uint32_t	max_total_ms;		/* hard ceiling for the whole preflight */
 	int		log_level;		/* 0 silent, 1 one line, 2 verbose */
 };
@@ -222,6 +238,7 @@ struct Report
 {
 	int		status;
 	uint32_t	flags;
+	uint8_t		mode;			/* 1 = minimal profile (handoff only) */
 	uint16_t	vendor;
 	uint16_t	device;
 	uint32_t	bar_size;
@@ -245,6 +262,7 @@ struct Report
 	uint32_t	rxdetect_mask_hi;	/* ports 32..63 */
 	uint8_t		reset_attempts;
 	uint8_t		msi_state;		/* 1 = MSI disabled, 2 = MSI-X disabled */
+	uint8_t		wrc_ports;		/* ports whose stale WRC was cleared */
 	char		line[256];
 };
 
@@ -332,12 +350,63 @@ static inline void out_kvs(Out& o, const char* k, const char* v)
 /* ------------------------------------------------------------------------- */
 /* Options / report helpers                                                  */
 /* ------------------------------------------------------------------------- */
+/*
+ * The profile the kext runs by default since v2, and the reason it is this
+ * small.
+ *
+ * On Renoir (1022:1639) the only thing the OS has to do to this controller
+ * before the family driver binds is the PCI-PM plus legacy-support hand-off
+ * Linux performs in pci-quirks.c:quirk_usb_handoff_xhci(): take OS ownership,
+ * mask the BIOS SMIs, wait out CNR, clear USBCMD.RS and wait for HCH. There is
+ * no register workaround to apply:
+ *
+ *   - neither GenericUSBXHCI nor either of its Ryzen forks contains FLADJ or
+ *     any "no-op register" patch (grep for fladj/FrameLength over all three
+ *     trees is empty), so the FLADJ 0x14 theory has no implementation behind
+ *     it; FLADJ is an Intel PCI-config register anyway;
+ *   - Linux has exactly one quirk for this device id, and it is not an
+ *     initialisation quirk: XHCI_BROKEN_D3COLD_S2I (xhci-pci.c:346), i.e. the
+ *     D3cold / system-to-idle path. That is why the D3->D0 settle delay lives
+ *     on the PCI side (see pf_pci_prepare in the kext) and not here;
+ *   - the fork that is reported to fix the boot hang does not reset, clean
+ *     ports or touch rings at all: it fails its own start() before reaching
+ *     ResetController() and leaves the controller to AppleUSBXHCIPCI.
+ *
+ * So the reset, the ring zeroing, the PORTSC rewrite and the MSI disable are
+ * opt-in: AppleUSBXHCIPCI resets the controller itself when it attaches, and
+ * a second, differently shaped reset only adds risk. -amdxhci_full restores
+ * the v1 profile for bisecting.
+ */
+static inline void MinimalDefaults(Options* o)
+{
+	o->halt		= true;
+	o->handoff	= true;
+	o->reset	= false;
+	o->ports	= false;
+	o->msi		= false;
+	o->portsc_wrc	= true;
+	o->rxdetect_all	= false;
+	o->dryrun	= false;
+	o->flr		= false;
+	o->cnr_ms	= 5000u;	/* Linux waits 5 s for CNR to clear  */
+	o->halt_ms	= 100u;		/* XHCI_MAX_HALT_USEC is 100 ms     */
+	o->reset_ms	= 1000u;
+	o->handoff_ms	= 1000u;	/* Linux waits 1 s for BIOS_OWNED   */
+	o->reset_retries = 1u;
+	o->flr_ms	= 200u;
+	o->d0_ms	= 120u;		/* Renoir D3->D0 settle, PCI side   */
+	o->max_total_ms	= 8000u;
+	o->log_level	= 1;
+}
+
 static inline void Defaults(Options* o)
 {
+	o->halt		= true;
 	o->handoff	= true;
 	o->reset	= true;
 	o->ports	= true;
 	o->msi		= true;
+	o->portsc_wrc	= true;
 	o->rxdetect_all	= false;
 	o->dryrun	= false;
 	o->flr		= false;
@@ -349,6 +418,7 @@ static inline void Defaults(Options* o)
 	o->flr_ms	= 200u;
 	o->max_total_ms	= 5000u;
 	o->log_level	= 1;
+	o->d0_ms	= 10u;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -668,6 +738,58 @@ static inline void do_zero_rings(const Io& io, Report* r)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Stage 6b: the one PORTSC quirk that has a source behind it                */
+/* ------------------------------------------------------------------------- */
+static inline void do_portsc_wrc(const Io& io, const Report* r, Report* out)
+{
+	/*
+	 * GenericUSBXHCI does exactly this in InitializePorts()
+	 * (GenericUSBXHCI/RootHub.cpp:557-571 of GUX-RyzenXHCIFix):
+	 *
+	 *     if (portSC & XHCI_PS_WRC)
+	 *             Write32Reg(&prs[port].PortSC,
+	 *                        (portSC & XHCI_PS_WRITEBACK_MASK) | XHCI_PS_WRC);
+	 *
+	 * A warm reset change latched by firmware survives into the OS: xHCI 1.1
+	 * says PORTSC.WRC is only cleared by writing one, and a controller that
+	 * still reports "warm reset completed" makes the next driver restart its
+	 * port state machine for no reason. Nothing else in PORTSC is touched, so
+	 * connection, enable, power and every other change bit stay exactly as
+	 * firmware left them. There is no AMD FLADJ: FLADJ lives in Intel PCH PCI
+	 * config space (GUX XHCIRegs.h:12-18 routes it at 0xD8 = USB3_PSSEN), so
+	 * writing it on a Renoir part would be a guess, not a port.
+	 */
+	uint32_t op = r->cap_length;
+	bool f = false;
+	uint32_t fixed = 0u;
+	uint32_t dead = 0u;
+
+	for (uint32_t p = 0; p < (uint32_t)r->num_ports; ++p) {
+		uint32_t off = op + kOpPortBase + p * kOpPortStride;
+		uint32_t psc = rd32(io, off, &f);
+		if (f)
+			break;
+		if (psc == 0u && ++dead == (uint32_t)r->num_ports) {
+			/*
+			 * Every PORTSC read back as zero: the register window is not
+			 * live (function still in D3, or BAR0 not decoded yet). Say so
+			 * instead of writing into a no-op register file.
+			 */
+			out->flags |= kFlagRegFault;
+			break;
+		}
+		if (psc & kPortWarmRstChg) {
+			wr32(io, off, (psc & kPortWriteBack) | kPortWarmRstChg);
+			++fixed;
+		}
+	}
+	if (fixed) {
+		out->wrc_ports = (uint8_t)fixed;
+		out->flags |= kFlagWrcFixed;
+	}
+}
+
+/* ------------------------------------------------------------------------- */
 /* Stage 7: status and port clean-up                                         */
 /* ------------------------------------------------------------------------- */
 static inline void do_ports(const Io& io, const Options& opt, Report* r)
@@ -813,6 +935,7 @@ static inline void build_line(Report* r)
 	out_kvhex(o, "ver", r->hci_version, 4);
 	out_kv(o, "ports", r->num_ports);
 	out_kv(o, "slots", r->num_slots);
+	out_kvs(o, "mode", r->mode ? "min" : "full");
 	if (r->legs_off != 0xFFFFFFFFu)
 		out_kvhex(o, "legs", r->legs_off, 3);
 	out_kvs(o, "ho", (r->flags & kFlagHandoffForced) ? "forced" :
@@ -820,15 +943,24 @@ static inline void build_line(Report* r)
 			(r->flags & kFlagLegacyMissing) ? "none" : "ok");
 	if (r->flags & (kFlagFlrOk | kFlagFlrTimeout))
 		out_kvs(o, "flr", (r->flags & kFlagFlrTimeout) ? "fail" : "ok");
-	out_kvs(o, "rst", (r->flags & kFlagResetOk) ? "ok" : "fail");
-	if (r->flags & kFlagResetOk) {
-		out_char(o, '/');
-		out_dec(o, r->wait_reset_ms);
-		out_str(o, "ms");
+	if (r->flags & kFlagWrcFixed)
+		out_kv(o, "wrc", r->wrc_ports);
+	if (r->mode) {
+		/* The minimal profile runs none of these three stages. */
+		out_kvs(o, "rst", "skip");
+		out_kvs(o, "rx", "skip");
+		out_kvs(o, "msi", "skip");
+	} else {
+		out_kvs(o, "rst", (r->flags & kFlagResetOk) ? "ok" : "fail");
+		if (r->flags & kFlagResetOk) {
+			out_char(o, '/');
+			out_dec(o, r->wait_reset_ms);
+			out_str(o, "ms");
+		}
+		out_kvhex(o, "rx", r->rxdetect_mask_lo, 8);
+		out_kvhex(o, "rxhi", r->rxdetect_mask_hi, 8);
+		out_kv(o, "msi", r->msi_state);
 	}
-	out_kvhex(o, "rx", r->rxdetect_mask_lo, 8);
-	out_kvhex(o, "rxhi", r->rxdetect_mask_hi, 8);
-	out_kv(o, "msi", r->msi_state);
 	out_kv(o, "t", r->total_ms);
 	out_char(o, ' ');
 	out_str(o, "flags=");
@@ -852,6 +984,12 @@ static inline Report Run(const Io& io, const Options& opt)
 	r.legs_off	= 0xFFFFFFFFu;
 	r.status	= kStatusBailed;
 	r.flags		= kFlagBailSafe;
+	/*
+	 * Profile marker for the report line. Minimal is derived from the
+	 * three stages that rewrite state AppleUSBXHCIPCI is about to
+	 * program itself, so -amdxhci_reset alone flips the label to full.
+	 */
+	r.mode		= (!opt.reset && !opt.ports && !opt.msi) ? 1u : 0u;
 
 	if (!Classify(io, &r))
 		goto out;
@@ -878,30 +1016,55 @@ static inline Report Run(const Io& io, const Options& opt)
 			r.flags |= kFlagRegFault;
 			goto done;
 		}
-
-		/* CNR must be clear before anything can be programmed. */
-		if ((r.sts_before & kStsNotReady) && !opt.dryrun) {
-			uint32_t w = wait_reg(io, op + kOpUsbSts, kStsNotReady, 0u,
-					      opt.cnr_ms, &f);
-			r.wait_cnr_ms = (w == kWaitTimeout) ? opt.cnr_ms : w;
-			if (f) {
-				r.flags |= kFlagRegFault;
-				goto done;
-			}
-			if (w == kWaitTimeout)
-				r.flags |= kFlagCnrTimeout;
-		}
 	}
 
+	/*
+	 * The order is Linux's, not ours: legacy hand-off first
+	 * (pci-quirks.c:1198-1226), then CNR (pci-quirks.c:1237), then halt
+	 * (pci-quirks.c:1247-1254). Polling CNR before the firmware has let go
+	 * of the controller is how a BIOS-owned xHC turns into a multi-second
+	 * stall, and that stall is charged to the whole boot.
+	 */
 	if (opt.handoff && !opt.dryrun)
 		do_handoff(io, opt, &r);
 
-	if (opt.reset && !opt.dryrun) {
-		do_halt(io, opt, &r);
-		do_reset(io, opt, &r);
+	if (!opt.dryrun && ((r.sts_before & kStsNotReady) || opt.reset)) {
+		uint32_t op = r.cap_length;
+		bool f = false;
+
+		/* CNR must be clear before anything can be programmed. */
+		uint32_t w = wait_reg(io, op + kOpUsbSts, kStsNotReady, 0u,
+				      opt.cnr_ms, &f);
+		r.wait_cnr_ms = (w == kWaitTimeout) ? opt.cnr_ms : w;
+		if (f) {
+			r.flags |= kFlagRegFault;
+			goto done;
+		}
+		if (w == kWaitTimeout)
+			r.flags |= kFlagCnrTimeout;
 	}
 
-	do_zero_rings(io, &r);
+	if (opt.halt && !opt.dryrun) {
+		/*
+		 * Linux clears USBCMD.RS and waits for HCH unconditionally
+		 * (pci-quirks.c:1247-1254); only the HCRST below belongs to the
+		 * "reset" switch, which is what AppleUSBXHCIPCI does itself.
+		 */
+		do_halt(io, opt, &r);
+		if (opt.reset) {
+			do_reset(io, opt, &r);
+			/*
+			 * Only a profile that reset the controller may zero the ring
+			 * pointers: doing it behind the family driver's back leaves a
+			 * controller pointing at address zero if that driver does not
+			 * reprogram them before the next hand-over.
+			 */
+			do_zero_rings(io, &r);
+		}
+	}
+
+	if (opt.portsc_wrc && !opt.dryrun)
+		do_portsc_wrc(io, &r, &r);
 
 	if (opt.ports && !opt.dryrun)
 		do_ports(io, opt, &r);

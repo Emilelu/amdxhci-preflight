@@ -15,11 +15,11 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>3.0.0</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>3.0.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AMDXHCIPreflight</key>
@@ -28,8 +28,26 @@
 			<string>com.yg.AMDXHCIPreflight</string>
 			<key>IOClass</key>
 			<string>com_yg_AMDXHCIPreflight</string>
-			<key>IOPCIClassMatch</key>
-			<string>0x0c033000</string>
+			<!--
+			     1022:1639 is the Renoir / Lucienne / Cezanne xHCI, the
+			     controller this preflight exists for (Linux spells the same
+			     id PCI_DEVICE_ID_AMD_RENOIR_XHCI). A primary match, not a
+			     class match: macOS already has a generic class-match driver
+			     for this class (AppleUSBXHCIPCI, probe score 0), and a class
+			     match here would also claim 1022:1633 (the GPU root port) and
+			     every other xHCI in the machine. Apple's own AMD entry,
+			     AppleAMDUSBXHCIPCI, lists only 0x73a4 / 0x73a6 - the
+			     400-series chipset - and does not cover this APU.
+			
+			     No IOMatchCategory key on purpose: without it IOKit puts this
+			     driver in the default match category together with
+			     AppleUSBXHCIPCI, so the higher IOProbeScore below is started
+			     first and - once start() returns false - the next candidate in
+			     that category is started. A custom category would let both
+			     attach in parallel.
+			-->
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x16391022</string>
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 			<!--
