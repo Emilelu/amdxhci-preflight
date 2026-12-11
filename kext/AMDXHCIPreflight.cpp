@@ -236,34 +236,43 @@ static const char* pf_pci_prepare(IOPCIDevice* device, uint32_t d0_ms)
 
 /* Run the preflight and publish the result. Returns false when skipped. */
 /*
- * The report also goes into NVRAM, not just into the device node.
- *
- * The ioreg property dies with the boot and the boot log is only readable once
- * a lot else worked; a variable survives both and any OS can read it back with
- * "nvram -p | grep amdxhci". That is what turns "the kext ran" into evidence:
- * the line carries the classifier verdict, the flag bits and the port count, so
- * a boot where nothing was wrong is distinguishable from one where the handoff
- * timed out. Best effort - a machine whose IODTNVRAM is not up yet keeps the
- * ioreg property and nothing else happens.
+ * Optional persistence is disabled by default: diagnostics must not wait for an
+ * unpublished service in the controller's early matching path. Explicit opt-in
+ * -amdxhci_nvram_report takes one snapshot of currently published services.
+ * This does not put a deadline around setProperty or guarantee durable storage.
+ * The compatibility key is shared by controllers and is not a boot identity.
  */
 static void pf_publish_nvram(const char* line, uint32_t status, uint32_t flags)
 {
-	IOService* svc = IOService::waitForService(
-		IOService::serviceMatching("IODTNVRAM"), (mach_timespec_t*)0);
+	uint32_t v;
+	if (!PE_parse_boot_argn("-amdxhci_nvram_report", &v, sizeof v))
+		return;
+	OSDictionary* matching = IOService::serviceMatching("IODTNVRAM");
+	if (!matching)
+		return;
+	IOService* svc = IOService::copyMatchingService(matching);
+	matching->release(); /* copyMatchingService does not consume the dictionary */
 	IODTNVRAM* nvram = svc ? OSDynamicCast(IODTNVRAM, svc) : 0;
 	char buf[256];
 	OSString* s;
-
-	if (!nvram)
+	if (!nvram) {
+		if (svc)
+			svc->release();
 		return;
+	}
 	snprintf(buf, sizeof buf, "%s|st=%u|fl=0x%x", line, status, flags);
 	s = OSString::withCString(buf);
-	if (!s)
+	if (!s) {
+		svc->release();
 		return;
+	}
 	const OSSymbol* key = OSSymbol::withCStringNoCopy("amdxhci-result");
-	if (key)
+	if (key) {
 		nvram->setProperty(key, s);
+		key->release();
+	}
 	s->release();
+	svc->release();
 }
 
 static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
@@ -324,8 +333,6 @@ static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 				    static_cast<unsigned long long>(opt.d0_ms), 32U);
 	}
 	report = amdxhci::Run(io, opt);
-	if (!opt.dryrun)
-		pf_publish_nvram(report.line, report.status, report.flags);
 
 	device->setProperty("amdxhci-preflight", report.line);
 	device->setProperty("amdxhci-status", static_cast<unsigned long long>(report.status), 32U);
@@ -349,6 +356,8 @@ static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 
 	IOLog("AMDXHCIPreflight: v" AMDXHCI_PF_VERSION " %s\n", report.line);
 	map->release();
+	if (!opt.dryrun)
+		pf_publish_nvram(report.line, report.status, report.flags);
 	return true;
 }
 
@@ -428,6 +437,7 @@ bool com_yg_AMDXHCIPreflight::start(IOService* provider)
 	 */
 	if (device->configRead16(kIOPCIConfigVendorID) != 0x1022U && !opt.dryrun) {
 		device->setProperty("amdxhci-preflight", "skipped: not an AMD controller");
+		super::stop(provider);
 		return false;
 	}
 
@@ -447,5 +457,6 @@ bool com_yg_AMDXHCIPreflight::start(IOService* provider)
 	 * one withdraws. That is the whole mechanism: own the controller for
 	 * the time it takes to make it reachable, then hand it back.
 	 */
+	super::stop(provider); /* balance successful super::start even when withdrawing on purpose */
 	return false;
 }

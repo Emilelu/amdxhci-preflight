@@ -33,7 +33,7 @@
 #define AMDXHCI_PREFLIGHT_H
 
 /* Bumped whenever the default profile changes; the kext logs it. */
-#define AMDXHCI_PF_VERSION "3.0.0"
+#define AMDXHCI_PF_VERSION "3.1.0"
 
 #include <stdint.h>
 
@@ -178,7 +178,9 @@ enum
 	kFlagFlrSkipped		= 1u << 17,	/* no PCIe capability, or no FLR support */
 	kFlagFlrTimeout		= 1u << 18,	/* FLR never reported completion */
 	kFlagMinimal		= 1u << 19,	/* legacy-handoff-only profile */
-	kFlagWrcFixed		= 1u << 20	/* stale PORTSC.WRC written back */
+	kFlagWrcFixed		= 1u << 20,	/* stale PORTSC.WRC written back */
+	kFlagHaltTimeout	= 1u << 21,	/* HCH not observed before the poll budget */
+	kFlagUnsafeState	= 1u << 22	/* live readiness/stop/reset prerequisites failed */
 };
 
 enum
@@ -227,7 +229,7 @@ struct Options
 	uint32_t	halt_ms;		/* wait for HCH after clearing RS */
 	uint32_t	reset_ms;		/* wait for HCRST to self-clear, per attempt */
 	uint32_t	handoff_ms;		/* wait for BIOS_OWNED to clear */
-	uint32_t	reset_retries;		/* total HCRST attempts, >= 1 */
+	uint32_t	reset_retries;		/* legacy option retained; unknown reset state is never retried */
 	uint32_t	flr_ms;			/* wait for FLR to report completion */
 	uint32_t	d0_ms;			/* PCI D3->D0 settle, used by the kext side */
 	uint32_t	max_total_ms;		/* hard ceiling for the whole preflight */
@@ -651,70 +653,85 @@ static inline bool do_halt(const Io& io, const Options& opt, Report* r)
 		r->flags |= kFlagRegFault;
 		return false;
 	}
+	if (cmd & kCmdReset) {
+		r->flags |= kFlagUnsafeState;
+		return false; /* never modify a command word during an unknown in-flight reset */
+	}
 	uint32_t quiet = cmd & ~(kCmdRunStop | kCmdIntEn | kCmdHsErrEn | kCmdWrapEvent);
 	if (quiet != cmd)
 		wr32(io, (uint32_t)r->cap_length + kOpUsbCmd, quiet);
 	r->cmd_before = cmd;
 
-	if (!(cmd & kCmdRunStop)) {
-		r->flags |= kFlagHalted;		/* already stopped */
-		return true;
-	}
+	/* RS=0 is a request, not proof the controller has stopped. Always observe HCH. */
 	uint32_t waited = wait_reg(io, (uint32_t)r->cap_length + kOpUsbSts,
 				   kStsHalted, kStsHalted, opt.halt_ms, &f);
 	r->wait_halt_ms = (waited == kWaitTimeout) ? opt.halt_ms : waited;
-	if (f)
+	if (f) {
 		r->flags |= kFlagRegFault;
-	if (waited == kWaitTimeout)
 		return false;
+	}
+	if (waited == kWaitTimeout) {
+		r->flags |= kFlagHaltTimeout;
+		return false;
+	}
 	r->flags |= kFlagHalted;
 	return true;
 }
 
 static inline void do_reset(const Io& io, const Options& opt, Report* r)
 {
+	/* Never let prior success metadata stand in for this reset attempt. */
+	r->flags &= ~static_cast<uint32_t>(kFlagResetOk | kFlagRingsZeroed);
+	r->reset_attempts = 0;
+	r->wait_reset_ms = 0;
 	uint32_t op = r->cap_length;
-	uint32_t attempts = opt.reset_retries ? opt.reset_retries : 1u;
 	bool f = false;
-
-	for (uint32_t i = 0; i < attempts; ++i) {
-		r->reset_attempts = (uint8_t)(i + 1u);
-		/* A ring pointer left over from firmware confuses the reset. */
-		wr32(io, op + kOpCrcrLo, 0u);
-		wr32(io, op + kOpCrcrHi, 0u);
-
-		uint32_t cmd = rd32(io, op + kOpUsbCmd, &f);
-		if (f) {
-			r->flags |= kFlagRegFault;
-			return;
-		}
-		wr32(io, op + kOpUsbCmd, (cmd & ~kCmdRunStop) | kCmdReset);
-
-		uint32_t waited = wait_reg(io, op + kOpUsbCmd, kCmdReset, 0u,
-					   opt.reset_ms, &f);
-		r->wait_reset_ms += (waited == kWaitTimeout) ? opt.reset_ms : waited;
-		if (f) {
-			r->flags |= kFlagRegFault;
-			return;
-		}
-		if (waited == kWaitTimeout)
-			continue;	/* try again */
-
-		/* Reset went through: wait for the controller to become ready. */
-		waited = wait_reg(io, op + kOpUsbSts, kStsNotReady, 0u,
-				  opt.cnr_ms, &f);
-		r->wait_cnr_ms += (waited == kWaitTimeout) ? opt.cnr_ms : waited;
-		if (f) {
-			r->flags |= kFlagRegFault;
-			return;
-		}
-		if (waited == kWaitTimeout)
-			r->flags |= kFlagCnrTimeout;
-
-		r->flags |= kFlagResetOk;
+	uint32_t cmd = rd32(io, op + kOpUsbCmd, &f);
+	uint32_t sts = rd32(io, op + kOpUsbSts, &f);
+	if (f) {
+		r->flags |= kFlagRegFault;
 		return;
 	}
-	r->flags |= kFlagResetTimeout;
+	if ((cmd & (kCmdRunStop | kCmdReset)) || (sts & kStsNotReady) || !(sts & kStsHalted)) {
+		r->flags |= kFlagUnsafeState;
+		return;
+	}
+
+	/* Do not zero CRCR before reset. An uncompleted reset is not permission to retry. */
+	r->reset_attempts = 1;
+	wr32(io, op + kOpUsbCmd, cmd | kCmdReset);
+	uint32_t waited = wait_reg(io, op + kOpUsbCmd, kCmdReset, 0u, opt.reset_ms, &f);
+	r->wait_reset_ms = (waited == kWaitTimeout) ? opt.reset_ms : waited;
+	if (f) {
+		r->flags |= kFlagRegFault;
+		return;
+	}
+	if (waited == kWaitTimeout) {
+		r->flags |= kFlagResetTimeout;
+		return; /* state unknown: no retry and no ring/port/MSI writes */
+	}
+	waited = wait_reg(io, op + kOpUsbSts, kStsNotReady, 0u, opt.cnr_ms, &f);
+	r->wait_cnr_ms += (waited == kWaitTimeout) ? opt.cnr_ms : waited;
+	if (f) {
+		r->flags |= kFlagRegFault;
+		return;
+	}
+	if (waited == kWaitTimeout) {
+		r->flags |= kFlagCnrTimeout;
+		return;
+	}
+	/* Reset completion does not carry an old Halted flag forward as live evidence. */
+	cmd = rd32(io, op + kOpUsbCmd, &f);
+	sts = rd32(io, op + kOpUsbSts, &f);
+	if (f) {
+		r->flags |= kFlagRegFault;
+		return;
+	}
+	if ((cmd & (kCmdRunStop | kCmdReset)) || (sts & kStsNotReady) || !(sts & kStsHalted)) {
+		r->flags |= kFlagUnsafeState;
+		return;
+	}
+	r->flags |= kFlagResetOk;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -722,13 +739,22 @@ static inline void do_reset(const Io& io, const Options& opt, Report* r)
 /* ------------------------------------------------------------------------- */
 static inline void do_zero_rings(const Io& io, Report* r)
 {
-	/*
-	 * Only safe when the controller is stopped. Writing DCBAAP while RS is
-	 * still set would make the HC fetch slot pointers from address zero.
-	 */
-	if (!(r->flags & (kFlagHalted | kFlagResetOk)))
+	r->flags &= ~static_cast<uint32_t>(kFlagRingsZeroed);
+	/* Only clean after this attempt reset successfully and live state remains quiescent. */
+	if (!(r->flags & kFlagResetOk))
 		return;
 	uint32_t op = r->cap_length;
+	bool f = false;
+	uint32_t cmd = rd32(io, op + kOpUsbCmd, &f);
+	uint32_t sts = rd32(io, op + kOpUsbSts, &f);
+	if (f) {
+		r->flags |= kFlagRegFault;
+		return;
+	}
+	if ((cmd & (kCmdRunStop | kCmdReset)) || (sts & kStsNotReady) || !(sts & kStsHalted)) {
+		r->flags |= kFlagUnsafeState;
+		return;
+	}
 	wr32(io, op + kOpCrcrLo, 0u);
 	wr32(io, op + kOpCrcrHi, 0u);
 	wr32(io, op + kOpDcbaapLo, 0u);
@@ -964,7 +990,7 @@ static inline void build_line(Report* r)
 	out_kv(o, "t", r->total_ms);
 	out_char(o, ' ');
 	out_str(o, "flags=");
-	out_hex(o, r->flags, 4);
+	out_hex(o, r->flags, 8);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1040,8 +1066,10 @@ static inline Report Run(const Io& io, const Options& opt)
 			r.flags |= kFlagRegFault;
 			goto done;
 		}
-		if (w == kWaitTimeout)
+		if (w == kWaitTimeout) {
 			r.flags |= kFlagCnrTimeout;
+			goto done; /* no programming while controller-not-ready remains set */
+		}
 	}
 
 	if (opt.halt && !opt.dryrun) {
@@ -1050,9 +1078,13 @@ static inline Report Run(const Io& io, const Options& opt)
 		 * (pci-quirks.c:1247-1254); only the HCRST below belongs to the
 		 * "reset" switch, which is what AppleUSBXHCIPCI does itself.
 		 */
-		do_halt(io, opt, &r);
+		if (!do_halt(io, opt, &r))
+			goto done; /* no ring, reset, port or MSI writes without observed HCH */
 		if (opt.reset) {
 			do_reset(io, opt, &r);
+			if (!(r.flags & kFlagResetOk) ||
+			    (r.flags & (kFlagCnrTimeout | kFlagResetTimeout | kFlagRegFault)))
+				goto done; /* reset/readiness is unknown: do not perform later cleanup */
 			/*
 			 * Only a profile that reset the controller may zero the ring
 			 * pointers: doing it behind the family driver's back leaves a
@@ -1060,6 +1092,8 @@ static inline Report Run(const Io& io, const Options& opt)
 			 * reprogram them before the next hand-over.
 			 */
 			do_zero_rings(io, &r);
+			if (!(r.flags & kFlagRingsZeroed))
+				goto done;
 		}
 	}
 
@@ -1081,7 +1115,7 @@ done:
 	}
 
 	if (r.flags & (kFlagCnrTimeout | kFlagResetTimeout | kFlagHandoffTimeout |
-		       kFlagRegFault | kFlagSkew | kFlagFlrTimeout))
+		       kFlagRegFault | kFlagSkew | kFlagFlrTimeout | kFlagHaltTimeout | kFlagUnsafeState))
 		r.status = kStatusWarn;
 	else
 		r.status = kStatusOk;

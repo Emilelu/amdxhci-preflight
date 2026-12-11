@@ -490,10 +490,10 @@ int main()
 		o.reset_retries = 2;
 		Report r = Run(m.io(), o);
 		check("stuck", "reset timeout", (r.flags & kFlagResetTimeout) != 0);
-		check_eq("stuck", "attempts", r.reset_attempts, 2);
+		check_eq("stuck", "no retry of unknown reset", r.reset_attempts, 1);
 		check_eq("stuck", "status", r.status, kStatusWarn);
-		check("stuck", "halted so rings are safe to zero", (r.flags & kFlagRingsZeroed) != 0);
-		check_eq("stuck", "dcbaap zeroed", (long)m.r32(0x70), 0);
+		check("stuck", "failed reset stops later ring writes", (r.flags & kFlagRingsZeroed) == 0);
+		check_eq("stuck", "dcbaap preserved after unknown reset", (long)m.r32(0x70), 0xC0FFEE00);
 		check("stuck", "bounded", r.total_ms <= 2 * 1000 + 1200 + 200);
 	}
 
@@ -529,7 +529,7 @@ int main()
 		Report r = Run(m.io(), o);
 		check("cnrnever", "timeout flag", (r.flags & kFlagCnrTimeout) != 0);
 		check_eq("cnrnever", "status", r.status, kStatusWarn);
-		check("cnrnever", "still tried reset", (r.flags & kFlagResetOk) != 0);
+		check("cnrnever", "no reset without readiness", (r.flags & kFlagResetOk) == 0 && r.reset_attempts == 0);
 	}
 
 	// 11. RX detect forced on every port ------------------------------------
