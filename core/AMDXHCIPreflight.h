@@ -13,20 +13,23 @@
 //    1. sanity: is there a real controller behind BAR0 (or a phantom device)?
 //    2. xHCI legacy support: mask the BIOS SMI enables, take OS ownership
 //    3. drain CNR, then halt the controller (clear RS / INTE)
+//    4. clear stale PORTSC.WRC (warm-reset change) without touching the rest
 //
-//    This is the whole of what Linux does on an AMD xHC before the driver
-//    binds (pci-quirks.c, quirk_usb_handoff_xhci). Nothing else has to be
-//    repaired on Renoir: see MinimalDefaults below for the evidence.
+//    This is what Linux does on an AMD xHC before the driver binds
+//    (pci-quirks.c, quirk_usb_handoff_xhci), plus the one PORTSC fix the
+//    GUX fork has. Nothing else has to be repaired on Renoir: see
+//    MinimalDefaults below for the evidence.
 //
 //  full (Defaults, v1 behaviour, opt-in with -amdxhci_full):
-//    4. host controller reset, bounded, with retries
-//    5. zero CRCR / DCBAAP / CONFIG (no firmware DMA state left)
-//    6. write-1-to-clear USBSTS and every port change bit, unstick link states
-//    7. disable MSI and MSI-X enable bits at the PCI level
-//    8. optional PCIe function level reset ahead of everything else
+//    5. host controller reset (HCRST), bounded, single attempt
+//    6. zero CRCR / DCBAAP / CONFIG (no firmware DMA state left)
+//    7. write-1-to-clear USBSTS and every port change bit, unstick link states
+//    8. disable MSI and MSI-X enable bits at the PCI level
+//    9. optional PCIe function level reset ahead of everything else
 //
-//  Everything is bounded in time, idempotent and safe to run on a
-//  controller that is already in a clean state.
+//  Every wait is bounded by its own timeout (there is no global ceiling);
+//  the code is idempotent and safe to run on a controller that is already
+//  in a clean state.
 //
 
 #ifndef AMDXHCI_PREFLIGHT_H
@@ -226,15 +229,15 @@ struct Options
 	bool		dryrun;			/* classify only: no MMIO write, no PCI-config write */
 	bool		flr;			/* PCIe function level reset before anything else */
 	bool		no_force_handoff;	/* on BIOS_OWNED timeout, do NOT clear the semaphore by force */
-	uint32_t	cnr_ms;			/* wait for CNR to drain, per attempt */
+	uint32_t	cnr_ms;			/* wait for CNR to drain */
 	uint32_t	halt_ms;		/* wait for HCH after clearing RS */
-	uint32_t	reset_ms;		/* wait for HCRST to self-clear, per attempt */
+	uint32_t	reset_ms;		/* wait for HCRST to self-clear */
 	uint32_t	handoff_ms;		/* wait for BIOS_OWNED to clear */
 	uint32_t	reset_retries;		/* legacy option retained; unknown reset state is never retried */
 	uint32_t	flr_ms;			/* wait for FLR to report completion */
 	uint32_t	d0_ms;			/* PCI D3->D0 settle, used by the kext side */
-	uint32_t	max_total_ms;		/* hard ceiling for the whole preflight */
-	int		log_level;		/* 0 silent, 1 one line, 2 verbose */
+	uint32_t	max_total_ms;		/* recorded, not enforced by the current code */
+	int		log_level;		/* 0 silent, >=1 one report line */
 };
 
 struct Report

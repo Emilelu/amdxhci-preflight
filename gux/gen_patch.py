@@ -31,10 +31,11 @@ ADAPTER = r'''#pragma mark -
 #pragma mark -
 
 /*
- * Runs before AppleUSBXHCIPCI can probe the same controller and leaves the
- * hardware halted, reset, free of firmware DMA state and with the legacy
- * support semaphore taken over. See AMDXHCIPreflight.h for the details and
- * README.md for why each step is needed on AMD platforms.
+ * Runs before AppleUSBXHCIPCI can probe the same controller and leaves it in
+ * a deterministic state (legacy hand-off, halt, stale WRC cleared; reset,
+ * ring zeroing, port cleanup and MSI disarm are opt-in via -amdxhci_full).
+ * See AMDXHCIPreflight.h for the details and docs/en/HOW-IT-WORKS.md for why
+ * each step is needed on AMD platforms.
  */
 static_assert(__builtin_offsetof(struct XHCICapRegisters, HCCParams) == 0x10U, "HCCParams offset");
 static_assert(__builtin_offsetof(struct XHCIOpRegisters, USBSts) == 0x04U, "USBSts offset");
@@ -121,7 +122,17 @@ static void amdxhci_pf_options(amdxhci::Options* opt)
 {
 	uint32_t v;
 
-	amdxhci::Defaults(opt);
+	amdxhci::MinimalDefaults(opt);
+	if (PE_parse_boot_argn("-amdxhci_full", &v, sizeof v))
+		amdxhci::Defaults(opt);
+	if (PE_parse_boot_argn("-amdxhci_reset", &v, sizeof v))
+		opt->reset = true;
+	if (PE_parse_boot_argn("-amdxhci_ports", &v, sizeof v))
+		opt->ports = true;
+	if (PE_parse_boot_argn("-amdxhci_msi", &v, sizeof v))
+		opt->msi = true;
+	if (PE_parse_boot_argn("-amdxhci_nohalt", &v, sizeof v))
+		opt->halt = false;
 	if (PE_parse_boot_argn("-amdxhci_nohandoff", &v, sizeof v))
 		opt->handoff = false;
 	if (PE_parse_boot_argn("-amdxhci_noreset", &v, sizeof v))
@@ -130,12 +141,16 @@ static void amdxhci_pf_options(amdxhci::Options* opt)
 		opt->ports = false;
 	if (PE_parse_boot_argn("-amdxhci_nomsi", &v, sizeof v))
 		opt->msi = false;
+	if (PE_parse_boot_argn("-amdxhci_nowrc", &v, sizeof v))
+		opt->portsc_wrc = false;
+	if (PE_parse_boot_argn("-amdxhci_wrc", &v, sizeof v))
+		opt->portsc_wrc = true;
 	if (PE_parse_boot_argn("-amdxhci_rxdetect_all", &v, sizeof v))
 		opt->rxdetect_all = true;
-	if (PE_parse_boot_argn("-amdxhci_dryrun", &v, sizeof v)) {
+	if (PE_parse_boot_argn("-amdxhci_dryrun", &v, sizeof v))
 		opt->dryrun = true;
-		opt->handoff = opt->reset = opt->ports = opt->msi = false;
-	}
+	if (PE_parse_boot_argn("-amdxhci_noforcehandoff", &v, sizeof v))
+		opt->no_force_handoff = true;
 	if (PE_parse_boot_argn("-amdxhci_flr", &v, sizeof v))
 		opt->flr = true;
 	if (PE_parse_boot_argn("-amdxhci_noflr", &v, sizeof v))
@@ -148,6 +163,8 @@ static void amdxhci_pf_options(amdxhci::Options* opt)
 		opt->reset_ms = v;
 	if (PE_parse_boot_argn("amdxhci_handoff_ms", &v, sizeof v) && v)
 		opt->handoff_ms = v;
+	if (PE_parse_boot_argn("amdxhci_d0_ms", &v, sizeof v) && v && v <= 5000U)
+		opt->d0_ms = v;
 	if (PE_parse_boot_argn("amdxhci_retries", &v, sizeof v) && v && v <= 8U)
 		opt->reset_retries = v;
 	if (PE_parse_boot_argn("amdxhci_log", &v, sizeof v))
@@ -155,14 +172,14 @@ static void amdxhci_pf_options(amdxhci::Options* opt)
 }
 
 /*
- * Put the function into D0 and make sure memory decoding and bus mastering are
- * both on. Firmware may hand the controller over in D3 or with bus mastering
- * off, and touching the registers in that state is what wedges a boot.
+ * Put the function into D0 and enable memory decoding. Bus mastering is left
+ * to AppleUSBXHCIPCI: enabling it before the controller is quiesced lets the
+ * firmware's stale rings DMA into freed memory.
  */
-static void amdxhci_pf_pci_prepare(IOPCIDevice* device)
+static void amdxhci_pf_pci_prepare(IOPCIDevice* device, uint32_t d0_ms)
 {
 	uint16_t cmd = device->configRead16(kIOPCIConfigCommand);
-	uint16_t want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
+	uint16_t want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace);
 
 	if (want != cmd)
 		device->configWrite16(kIOPCIConfigCommand, want);
@@ -173,7 +190,11 @@ static void amdxhci_pf_pci_prepare(IOPCIDevice* device)
 		if (pmcsr & 3U) {
 			device->configWrite16(static_cast<uint8_t>(pmOff + 4U),
 					      static_cast<uint16_t>(pmcsr & ~3U));
-			IOSleep(10);
+			IOSleep(d0_ms ? d0_ms : 120U);
+			cmd = device->configRead16(kIOPCIConfigCommand);
+			want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace);
+			if (want != cmd)
+				device->configWrite16(kIOPCIConfigCommand, want);
 		}
 	}
 }
@@ -216,7 +237,11 @@ static void amdxhci_pf_run(IOPCIDevice* device, IOMemoryMap* map)
 	io.device	= device->configRead16(kIOPCIConfigDeviceID);
 
 	device->setProperty("amdxhci-preflight-enabled", true);
-	amdxhci_pf_pci_prepare(device);
+	device->setProperty("amdxhci-version", AMDXHCI_PF_VERSION);
+	device->setProperty("amdxhci-mode",
+			    (opt.reset || opt.ports || opt.msi) ? "full" : "min");
+	if (!opt.dryrun)
+		amdxhci_pf_pci_prepare(device, opt.d0_ms);
 	report = amdxhci::Run(io, opt);
 
 	device->setProperty("amdxhci-preflight", report.line);
@@ -226,6 +251,11 @@ static void amdxhci_pf_run(IOPCIDevice* device, IOMemoryMap* map)
 	device->setProperty("amdxhci-legacy-cap", static_cast<unsigned long long>(report.legs_off), 32U);
 	device->setProperty("amdxhci-reset-attempts", static_cast<unsigned long long>(report.reset_attempts), 32U);
 	device->setProperty("amdxhci-total-ms", static_cast<unsigned long long>(report.total_ms), 32U);
+	device->setProperty("amdxhci-bar-bytes", static_cast<unsigned long long>(report.bar_size), 32U);
+	device->setProperty("amdxhci-hci-version",
+			    static_cast<unsigned long long>(report.hci_version), 32U);
+	if (opt.dryrun)
+		device->setProperty("amdxhci-dryrun", true);
 	if (report.flags & amdxhci::kFlagPhantom)
 		device->setProperty("amdxhci-phantom", true);
 }
@@ -234,13 +264,12 @@ static void amdxhci_pf_run(IOPCIDevice* device, IOMemoryMap* map)
 # configWrite16 block  ->  read-modify-write + preflight + hand over
 NEW_CMDPTR = r'''	/*
 	 * Read-modify-write: the original plain write also cleared bus mastering
-	 * while the BIOS could still own the xHC and be DMA'ing into it. On AMD
-	 * boards that is a reliable way to get a PCIe UR/AER storm during boot.
+	 * while the BIOS could still own the xHC and be DMA'ing into it. Enable
+	 * memory decoding only; bus mastering is left to AppleUSBXHCIPCI.
 	 */
 	{
 		uint16_t pciCmd = _device->configRead16(kIOPCIConfigCommand);
-		uint16_t pciWant = static_cast<uint16_t>(pciCmd | kIOPCICommandMemorySpace |
-							 kIOPCICommandBusMaster);
+		uint16_t pciWant = static_cast<uint16_t>(pciCmd | kIOPCICommandMemorySpace);
 		if (pciWant != pciCmd)
 			_device->configWrite16(kIOPCIConfigCommand, pciWant);
 	}
@@ -252,9 +281,10 @@ NEW_CMDPTR = r'''	/*
 	 * device happened to be plugged in. That is the intermittent boot hang.
 	 *
 	 * Do the hand-over properly instead: put the function in D0, take the
-	 * legacy semaphore, halt, reset, drop every piece of firmware DMA state
-	 * and disarm MSI/MSI-X, so the next driver always starts from the same
-	 * clean slate. The remainder of this function is never reached.
+	 * legacy semaphore, drain CNR, halt and clear stale PORTSC.WRC (minimal
+	 * profile, the default). -amdxhci_full additionally does HCRST, ring
+	 * zeroing, port cleanup and MSI/MSI-X disarm. The remainder of this
+	 * function is never reached.
 	 */
 	amdxhci_pf_run(_device, _deviceBase);
 	UIMFinalize();
