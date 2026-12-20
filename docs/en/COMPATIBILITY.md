@@ -31,7 +31,7 @@ These are **ranges inferred from dependency and binary checks**, not per-version
 
 **Lenovo Legion R7000 2020 (Renoir `1022:1639`), macOS 26.7.3 (25G342)**
 
-- 3.1.0 loaded through OpenCore injection: `kmutil showloaded` shows `com.yg.AMDXHCIPreflight`; `ioreg` shows `amdxhci-version = 3.1.0`, `amdxhci-ran = Yes`, `amdxhci-status = 0`, `amdxhci-mode = full`, `amdxhci-preflight = ok 0x1022:0x1639 … ho=forced/ok rst=ok/1ms ports=6 mode=full`; `GenericUSBXHCI` was not loaded.
+- 3.1.0 loaded through OpenCore injection: `kmutil showloaded` shows `com.emilelu.AMDXHCIPreflight`; `ioreg` shows `amdxhci-version = 3.1.0`, `amdxhci-ran = Yes`, `amdxhci-status = 0`, `amdxhci-mode = full`, `amdxhci-preflight = ok 0x1022:0x1639 … ho=forced/ok rst=ok/1ms ports=6 mode=full`; `GenericUSBXHCI` was not loaded.
 - One auto-reset was still observed during verbose boot on the first boot, after which macOS started. **n=1, not fully fixed.**
 - 3.1.1 targets that early reset with two changes (no bus mastering before quiesce; `-amdxhci_noforcehandoff`) and has been built and deployed to that machine's EFI; more cold-boot samples are needed.
 

@@ -43,7 +43,7 @@ pf_realm_t _realmain = { pf_realmain };
 
 kmod_info_t kmod_info = {
 	0, KMOD_INFO_VERSION, -1U,
-	{ "com.yg.AMDXHCIPreflight" },
+	{ "com.emilelu.AMDXHCIPreflight" },
 	{ "3.1.1" },
 	-1, 0, 0, 0, 0,
 	pf_realmain, 0

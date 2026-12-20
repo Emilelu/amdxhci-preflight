@@ -31,7 +31,7 @@
 
 **Lenovo Legion R7000 2020（Renoir `1022:1639`），macOS 26.7.3（25G342）**
 
-- 3.1.0 通过 OpenCore 注入成功加载：`kmutil showloaded` 可见 `com.yg.AMDXHCIPreflight`；`ioreg` 有 `amdxhci-version = 3.1.0`、`amdxhci-ran = Yes`、`amdxhci-status = 0`、`amdxhci-mode = full`、`amdxhci-preflight = ok 0x1022:0x1639 … ho=forced/ok rst=ok/1ms ports=6 mode=full`；`GenericUSBXHCI` 未加载。
+- 3.1.0 通过 OpenCore 注入成功加载：`kmutil showloaded` 可见 `com.emilelu.AMDXHCIPreflight`；`ioreg` 有 `amdxhci-version = 3.1.0`、`amdxhci-ran = Yes`、`amdxhci-status = 0`、`amdxhci-mode = full`、`amdxhci-preflight = ok 0x1022:0x1639 … ho=forced/ok rst=ok/1ms ports=6 mode=full`；`GenericUSBXHCI` 未加载。
 - 首次启动在 verbose 阶段仍观察到一次自动复位，之后进入 macOS。**n=1，未完全解决**。
 - 3.1.1 针对早期复位做了两处调整（quiesce 前不打开 bus mastering；新增 `-amdxhci_noforcehandoff`），已构建并部署到该机 EFI；需要更多冷启动样本确认。
 

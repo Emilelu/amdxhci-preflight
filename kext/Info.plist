@@ -7,7 +7,7 @@
 	<key>CFBundleExecutable</key>
 	<string>AMDXHCIPreflight</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.yg.AMDXHCIPreflight</string>
+	<string>com.emilelu.AMDXHCIPreflight</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -25,9 +25,9 @@
 		<key>AMDXHCIPreflight</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
-			<string>com.yg.AMDXHCIPreflight</string>
+			<string>com.emilelu.AMDXHCIPreflight</string>
 			<key>IOClass</key>
-			<string>com_yg_AMDXHCIPreflight</string>
+			<string>com_emilelu_AMDXHCIPreflight</string>
 			<!--
 			     1022:1639 is the Renoir / Lucienne / Cezanne xHCI, the
 			     controller this preflight exists for (Linux spells the same

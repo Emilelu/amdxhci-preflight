@@ -367,18 +367,18 @@ static bool pf_run(IOPCIDevice* device, amdxhci::Options opt)
 	return true;
 }
 
-class com_yg_AMDXHCIPreflight : public IOService
+class com_emilelu_AMDXHCIPreflight : public IOService
 {
-	OSDeclareDefaultStructors(com_yg_AMDXHCIPreflight)
+	OSDeclareDefaultStructors(com_emilelu_AMDXHCIPreflight)
 
 public:
 	virtual IOService*	probe(IOService* provider, SInt32* score);
 	virtual bool		start(IOService* provider);
 };
 
-OSDefineMetaClassAndStructors(com_yg_AMDXHCIPreflight, IOService)
+OSDefineMetaClassAndStructors(com_emilelu_AMDXHCIPreflight, IOService)
 
-IOService* com_yg_AMDXHCIPreflight::probe(IOService* provider, SInt32* score)
+IOService* com_emilelu_AMDXHCIPreflight::probe(IOService* provider, SInt32* score)
 {
 	IOPCIDevice* device = OSDynamicCast(IOPCIDevice, provider);
 	uint16_t vendor, devid;
@@ -425,7 +425,7 @@ IOService* com_yg_AMDXHCIPreflight::probe(IOService* provider, SInt32* score)
 	return this;
 }
 
-bool com_yg_AMDXHCIPreflight::start(IOService* provider)
+bool com_emilelu_AMDXHCIPreflight::start(IOService* provider)
 {
 	IOPCIDevice* device = OSDynamicCast(IOPCIDevice, provider);
 	amdxhci::Options opt;
