@@ -1,5 +1,7 @@
 # AMDXHCIPreflight
 
+简体中文 | [English](README.en.md)
+
 针对 AMD 平台黑苹果 **xHCI 开机卡死**（光标卡住、进度条不动、`IOConsoleUsers` 之后黑屏）的 OpenCore preflight kext。
 
 它在 `AppleUSBXHCIPCI` 绑定控制器**之前**运行，把固件/BIOS 留下的 xHC 状态整理成确定初态，然后主动退出，把控制器交还给 Apple 驱动。

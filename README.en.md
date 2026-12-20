@@ -1,5 +1,7 @@
 # AMDXHCIPreflight
 
+[简体中文](README.md) | English
+
 An OpenCore preflight kext for the AMD hackintosh **xHCI boot hang** (spinning cursor, frozen progress bar, black screen after `IOConsoleUsers`).
 
 It runs **before** `AppleUSBXHCIPCI` binds the controller, puts the xHC back into a deterministic state after firmware/BIOS left it dirty, then deliberately withdraws and hands the controller to Apple's driver.
