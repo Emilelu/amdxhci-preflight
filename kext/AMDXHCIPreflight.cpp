@@ -89,6 +89,8 @@ static void pf_options(amdxhci::Options* opt)
 		opt->rxdetect_all = true;
 	if (PE_parse_boot_argn("-amdxhci_dryrun", &v, sizeof v))
 		opt->dryrun = true;
+	if (PE_parse_boot_argn("-amdxhci_noforcehandoff", &v, sizeof v))
+		opt->no_force_handoff = true;
 	if (PE_parse_boot_argn("-amdxhci_flr", &v, sizeof v))
 		opt->flr = true;
 	if (PE_parse_boot_argn("-amdxhci_noflr", &v, sizeof v))
@@ -188,14 +190,18 @@ static void pf_log(void* ctx, const char* msg)
 }
 
 /*
- * Put the function in D0 and enable memory decoding plus bus mastering.
- * Firmware frequently hands the controller over in D3 or with bus mastering
- * off, and touching the registers in that state is what wedges a boot.
+ * Put the function in D0 and enable memory decoding.
+ * Firmware frequently hands the controller over in D3, and touching the
+ * registers in that state is what wedges a boot. Bus mastering is left
+ * alone here: it is enabled later by AppleUSBXHCIPCI.
  */
 static const char* pf_pci_prepare(IOPCIDevice* device, uint32_t d0_ms)
 {
 	uint16_t cmd = device->configRead16(kIOPCIConfigCommand);
-	uint16_t want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
+	/* Memory space only: bus mastering is left to AppleUSBXHCIPCI. Enabling it here,
+	 * while the firmware's rings may still point at freed memory, lets the controller
+	 * DMA into them before it is quiesced -- a machine reset on some boards. */
+	uint16_t want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace);
 
 	if (want != cmd)
 		device->configWrite16(kIOPCIConfigCommand, want);
@@ -227,7 +233,7 @@ static const char* pf_pci_prepare(IOPCIDevice* device, uint32_t d0_ms)
 
 	/* Some functions lose the command word across the transition. */
 	cmd = device->configRead16(kIOPCIConfigCommand);
-	want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace | kIOPCICommandBusMaster);
+	want = static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace);
 	if (want != cmd)
 		device->configWrite16(kIOPCIConfigCommand, want);
 

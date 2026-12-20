@@ -403,6 +403,9 @@ kmutil showloaded --list-only | grep -i amdxhci
 | `-amdxhci_nomsi` | 不动 MSI/MSI-X |
 | `-amdxhci_rxdetect_all` | 所有端口一律强制回 RxDetect（有些 AMD 板子必须这样） |
 | `-amdxhci_dryrun` | 只分类、只报告，零 MMIO 写、零 PCI 配置写 |
+| `-amdxhci_nowrc` / `-amdxhci_wrc` | 3.1.0：关闭 / 强制清理残留的 PORTSC.WRC（默认清理） |
+| `-amdxhci_noforcehandoff` | 3.1.1：交权超时后不强制清 BIOS_OWNED，只报超时让 AppleUSBXHCIPCI 接手 |
+| `-amdxhci_nvram_report` | 3.1.0：可选把结果写入 NVRAM（默认关，需要时显式加） |
 | `-amdxhci_anyvendor` | 允许在非 `0x1022` 控制器上匹配；只配合 dryrun 用来验链路 |
 | `-amdxhci_flr` | 先做 PCIe Function Level Reset（把整个 function 打回热复位状态） |
 | `-amdxhci_noflr` | 明确不做 FLR（默认就是不做） |
@@ -477,3 +480,13 @@ v2 之后这一版只加了一件东西，但它决定了这个 kext 到底能�
 仍然刻意 `return false` 交还给 `AppleUSBXHCIPCI`——本 kext 从不占用控制器，只负责把它整理成 Apple 能接手的初态。每一步都有界，超时只置 flag，最坏 ~1.3 s，`max_total_ms` 硬上限 5 s。
 
 关闭：`-amdxhci_off`（完全跳过）；`-amdxhci_dryrun`（只分类，零写入）。
+
+---
+
+## 3.1.1
+
+在 3.1.0（交权重置/清理安全加固）基础上：
+
+- **不再提前打开 bus mastering**：`pf_pci_prepare()` 只开启 memory space，bus mastering 交给 `AppleUSBXHCIPCI`，避免固件遗留的 ring 在控制器被 quiesce 前被 DMA。
+- **新增 `-amdxhci_noforcehandoff`**：BIOS_OWNED 超时后只置 `kFlagHandoffTimeout`，不强行清信号量，留给固件 / AppleUSBXHCIPCI 处理。
+- 版本号 3.1.1（`core/AMDXHCIPreflight.h` + `kext/Info.plist`）。

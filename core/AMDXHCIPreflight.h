@@ -33,7 +33,7 @@
 #define AMDXHCI_PREFLIGHT_H
 
 /* Bumped whenever the default profile changes; the kext logs it. */
-#define AMDXHCI_PF_VERSION "3.1.0"
+#define AMDXHCI_PF_VERSION "3.1.1"
 
 #include <stdint.h>
 
@@ -225,6 +225,7 @@ struct Options
 	bool		rxdetect_all;		/* force RxDetect on every port, not only stuck ones */
 	bool		dryrun;			/* classify only: no MMIO write, no PCI-config write */
 	bool		flr;			/* PCIe function level reset before anything else */
+	bool		no_force_handoff;	/* on BIOS_OWNED timeout, do NOT clear the semaphore by force */
 	uint32_t	cnr_ms;			/* wait for CNR to drain, per attempt */
 	uint32_t	halt_ms;		/* wait for HCH after clearing RS */
 	uint32_t	reset_ms;		/* wait for HCRST to self-clear, per attempt */
@@ -390,6 +391,7 @@ static inline void MinimalDefaults(Options* o)
 	o->rxdetect_all	= false;
 	o->dryrun	= false;
 	o->flr		= false;
+	o->no_force_handoff = false;
 	o->cnr_ms	= 5000u;	/* Linux waits 5 s for CNR to clear  */
 	o->halt_ms	= 100u;		/* XHCI_MAX_HALT_USEC is 100 ms     */
 	o->reset_ms	= 1000u;
@@ -412,6 +414,7 @@ static inline void Defaults(Options* o)
 	o->rxdetect_all	= false;
 	o->dryrun	= false;
 	o->flr		= false;
+	o->no_force_handoff = false;
 	o->cnr_ms	= 1200u;
 	o->halt_ms	= 250u;
 	o->reset_ms	= 1000u;
@@ -630,6 +633,13 @@ static inline void do_handoff(const Io& io, const Options& opt, Report* r)
 		return;
 	}
 	if (waited == kWaitTimeout) {
+		if (opt.no_force_handoff) {
+			/* Leave the semaphore to the firmware: a forced clear while the
+			 * firmware is still using the controller is what wedges some
+			 * boards. Report the timeout and let AppleUSBXHCIPCI try. */
+			r->flags |= kFlagHandoffTimeout;
+			return;
+		}
 		/*
 		 * BIOS did not let go. Clear the semaphore by hand and keep the
 		 * OS-owned bit: the firmware SMI handler is already masked above,

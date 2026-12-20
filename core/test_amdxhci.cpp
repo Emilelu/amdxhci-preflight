@@ -482,6 +482,20 @@ int main()
 		check("sticky", "waited about handoff_ms", r.wait_handoff_ms >= 900 && r.wait_handoff_ms <= 1100);
 	}
 
+	// 6b. BIOS refuses to let go, noforcehandoff -----------------------------
+	{
+		banner("bios sticky, noforcehandoff");
+		Mock m(Mock::kBiosSticky, 8);
+		Options o = fast_opts();
+		o.no_force_handoff = true;
+		Report r = Run(m.io(), o);
+		check("noforc", "no forced flag", (r.flags & kFlagHandoffForced) == 0);
+		check("noforc", "handoff timeout", (r.flags & kFlagHandoffTimeout) != 0);
+		check_eq("noforc", "bios owned preserved", (long)(m.legs_sup & kLegSupBiosOwned), kLegSupBiosOwned);
+		check_eq("noforc", "os owned set", (long)(m.legs_sup & kLegSupOsOwned), kLegSupOsOwned);
+		check("noforc", "waited about handoff_ms", r.wait_handoff_ms >= 900 && r.wait_handoff_ms <= 1100);
+	}
+
 	// 7. reset never completes ---------------------------------------------
 	{
 		banner("reset stuck");
